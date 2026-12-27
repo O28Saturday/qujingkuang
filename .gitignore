@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+取景框.ico
+*_去黑边/
+去黑边/
+*.tmp
+Thumbs.db
+.DS_Store
