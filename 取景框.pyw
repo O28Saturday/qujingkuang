@@ -386,13 +386,7 @@ class App(_Base):
         # 快捷键：Ctrl+Enter 开始处理，Ctrl+F 聚焦筛选框
         self.bind_all("<Control-Return>", self._on_ctrl_enter)
         self.bind_all("<Control-f>", self._focus_filter)
-        # 启动时自动回到上次的文件夹
-        if self._saved_dir and Path(self._saved_dir).is_dir():
-            try:
-                self.base_dir = Path(self._saved_dir)
-                self._reload_from_base()
-            except Exception:
-                self.base_dir = None
+        # 启动时保持空列表（不自动载入上次的文件夹）；上次的文件夹只用作「选择图片 / 选择文件夹」对话框的起始位置
 
     def _set_icon(self):
         try:
