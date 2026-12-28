@@ -891,10 +891,13 @@ class App(_Base):
 
         st = {"bars": list(cur), "s": 1.0, "cx": w / 2, "cy": h / 2, "fit": True,
               "fit_s": 1.0, "photo": None, "img": None, "drag": None, "off": 0.0,
-              "syncing": False}
+              "syncing": False, "px": 0, "py": 0, "pcx": 0.0, "pcy": 0.0}
+        self._ft = st
 
         bar = ttk.Frame(win)
         bar.pack(side="bottom", fill="x", padx=10, pady=8)
+        ttk.Label(win, text="滚轮 = 以鼠标位置放大 · 放大后按住画面可上下左右拖动 · 拖红边 = 调整裁剪 · Esc 取消",
+                  foreground="#666").pack(side="top", anchor="w", padx=10, pady=(6, 2))
         cv = tk.Canvas(win, bg="#2b2b2b", highlightthickness=0)
         cv.pack(side="top", fill="both", expand=True)
 
@@ -1029,14 +1032,28 @@ class App(_Base):
         cur_map = {"l": "sb_h_double_arrow", "r": "sb_h_double_arrow",
                    "t": "sb_v_double_arrow", "b": "sb_v_double_arrow"}
 
+        def zoomed():
+            return st["s"] > st["fit_s"] * 1.02
+
         def on_motion(e):
             if st["drag"]:
                 return
-            cv.configure(cursor=cur_map.get(edge_at(e.x, e.y), ""))
+            edge = edge_at(e.x, e.y)
+            if edge:
+                cv.configure(cursor=cur_map[edge])
+            elif zoomed():
+                cv.configure(cursor="fleur")     # 放大后：按住可直接拖画面
+            else:
+                cv.configure(cursor="")
 
         def on_press(e):
             edge = edge_at(e.x, e.y)
             if not edge:
+                if zoomed():                     # 放大状态：按住图拖动画布
+                    st["drag"] = "pan"
+                    st["px"], st["py"] = e.x, e.y
+                    st["pcx"], st["pcy"] = st["cx"], st["cy"]
+                    cv.configure(cursor="fleur")
                 return
             l, t, r, b = st["bars"]
             ix, iy = to_orig(e.x, e.y)
@@ -1054,6 +1071,12 @@ class App(_Base):
         def on_drag(e):
             edge = st["drag"]
             if not edge:
+                return
+            if edge == "pan":
+                st["fit"] = False
+                st["cx"] = min(max(st["pcx"] - (e.x - st["px"]) / st["s"], 0), w)
+                st["cy"] = min(max(st["pcy"] - (e.y - st["py"]) / st["s"], 0), h)
+                draw()
                 return
             l, t, r, b = st["bars"]
             ix, iy = to_orig(e.x, e.y)
