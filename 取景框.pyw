@@ -479,7 +479,7 @@ class App(_Base):
                         command=self._on_manual_change).pack(side="left", padx=(2, 0))
             v.trace_add("write", self._on_manual_change)
         ttk.Button(tune, text="恢复自动", command=self._reset_manual).pack(side="left", padx=(12, 0))
-        ttk.Label(tune, text="← 也可拖红线", foreground="#888").pack(side="left", padx=(10, 0))
+        ttk.Button(tune, text="放大微调…", command=self.open_fine_tune).pack(side="left", padx=(8, 0))
         self.lbl_before = ttk.Label(right, text="选择图片后在这里预览", anchor="center")
         self.lbl_before.pack(side="left", expand=True, padx=8, pady=8)
         self.lbl_after = ttk.Label(right, text="", anchor="center")
@@ -868,6 +868,235 @@ class App(_Base):
     def _on_pv_leave(self, _evt):
         if not self._drag_edge:
             self.lbl_before.configure(cursor="")
+
+    # ---------- 放大微调窗口 ----------
+    def open_fine_tune(self):
+        """放大微调：大图 + 滚轮放大；框内 = 保留的画面，框外变暗 = 裁掉；拖红边精确对齐。"""
+        p = self._cur_file
+        if p is None:
+            return
+        try:
+            rgb, w, h, _ = self._load_src(p)
+            auto = detect_bars(rgb, self.cfg_mean.get(), self.cfg_max.get(), self.cfg_min.get())
+        except Exception as e:
+            messagebox.showwarning("打开失败", str(e))
+            return
+        cur = self._clamp_bars(w, h, *(self.manual.get(p, auto)))
+        sw_, sh_ = self.winfo_screenwidth(), self.winfo_screenheight()
+        win = tk.Toplevel(self)
+        win.title(f"放大微调 — {p.name}")
+        ww, wh = min(1280, sw_ - 60), min(860, sh_ - 90)
+        win.geometry(f"{ww}x{wh}+{max(10, (sw_ - ww) // 2)}+{max(10, (sh_ - wh) // 2)}")
+        win.transient(self)
+
+        st = {"bars": list(cur), "s": 1.0, "cx": w / 2, "cy": h / 2, "fit": True,
+              "fit_s": 1.0, "photo": None, "img": None, "drag": None, "off": 0.0,
+              "syncing": False}
+
+        bar = ttk.Frame(win)
+        bar.pack(side="bottom", fill="x", padx=10, pady=8)
+        cv = tk.Canvas(win, bg="#2b2b2b", highlightthickness=0)
+        cv.pack(side="top", fill="both", expand=True)
+
+        ttk.Label(bar, text="裁掉(px):").pack(side="left")
+        fvars = {}
+        for key, short in (("t", "上"), ("b", "下"), ("l", "左"), ("r", "右")):
+            ttk.Label(bar, text=short).pack(side="left", padx=(8, 0))
+            v = tk.StringVar()
+            fvars[key] = v
+            ttk.Spinbox(bar, from_=0, to=5000, width=4, textvariable=v).pack(side="left", padx=(2, 0))
+        zoom_lbl = ttk.Label(bar, text="", foreground="#666")
+        ttk.Button(bar, text="确定", command=lambda: ok()).pack(side="right")
+        ttk.Button(bar, text="取消", command=win.destroy).pack(side="right", padx=(0, 8))
+        ttk.Button(bar, text="＋", width=2, command=lambda: zoom_at_center(1.25)).pack(side="left", padx=(12, 0))
+        ttk.Button(bar, text="－", width=2, command=lambda: zoom_at_center(0.8)).pack(side="left", padx=(2, 0))
+        zoom_lbl.pack(side="left", padx=(8, 0))
+        ttk.Button(bar, text="适应窗口", command=lambda: (st.__setitem__("fit", True), draw())).pack(side="left", padx=(10, 0))
+        ttk.Button(bar, text="自动判定", command=lambda: auto_reset()).pack(side="left", padx=(8, 0))
+
+        def to_orig(x, y):
+            cw, ch = cv.winfo_width(), cv.winfo_height()
+            return st["cx"] + (x - cw / 2) / st["s"], st["cy"] + (y - ch / 2) / st["s"]
+
+        def screen_edges():
+            cw, ch = cv.winfo_width(), cv.winfo_height()
+            s, cx, cy = st["s"], st["cx"], st["cy"]
+            l, t, r, b = st["bars"]
+            return (cw / 2 + (l - cx) * s, ch / 2 + (t - cy) * s,
+                    cw / 2 + (w - r - cx) * s, ch / 2 + (h - b - cy) * s)
+
+        def sync_vars():
+            st["syncing"] = True
+            try:
+                l, t, r, b = st["bars"]
+                fvars["l"].set(str(l))
+                fvars["t"].set(str(t))
+                fvars["r"].set(str(r))
+                fvars["b"].set(str(b))
+            finally:
+                st["syncing"] = False
+
+        def on_var(*_a):
+            if st["syncing"]:
+                return
+            try:
+                l = int(float(fvars["l"].get().strip()))
+                t = int(float(fvars["t"].get().strip()))
+                r = int(float(fvars["r"].get().strip()))
+                b = int(float(fvars["b"].get().strip()))
+            except ValueError:
+                return
+            if min(l, t, r, b) < 0:
+                return
+            st["bars"] = list(self._clamp_bars(w, h, l, t, r, b))
+            draw()
+
+        for v in fvars.values():
+            v.trace_add("write", on_var)
+
+        def draw():
+            cw, ch = cv.winfo_width(), cv.winfo_height()
+            if cw < 20 or ch < 20:
+                return
+            fit_s = min(cw / w, ch / h) * 0.98
+            st["fit_s"] = fit_s
+            if st["fit"]:
+                st["s"], st["cx"], st["cy"] = fit_s, w / 2, h / 2
+            s, cx, cy = st["s"], st["cx"], st["cy"]
+            x0 = cx - (cw / 2) / s
+            y0 = cy - (ch / 2) / s
+            x1 = cx + (cw / 2) / s
+            y1 = cy + (ch / 2) / s
+            vx0, vy0 = max(0, int(x0)), max(0, int(y0))
+            vx1, vy1 = min(w, int(x1) + 2), min(h, int(y1) + 2)
+            frame = Image.new("RGBA", (cw, ch), (43, 43, 43, 255))
+            if vx1 > vx0 and vy1 > vy0:
+                tw = max(1, int(round((vx1 - vx0) * s)))
+                th = max(1, int(round((vy1 - vy0) * s)))
+                view = rgb.crop((vx0, vy0, vx1, vy1)).resize((tw, th), Image.BILINEAR)
+                ox = int(round(cw / 2 + (vx0 - cx) * s))
+                oy = int(round(ch / 2 + (vy0 - cy) * s))
+                frame.paste(view.convert("RGBA"), (ox, oy))
+            kx0, ky0, kx1, ky1 = screen_edges()
+            ov = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+            dd = ImageDraw.Draw(ov)
+
+            def shade(x0, y0, x1, y1):
+                a, b = sorted((max(0, min(cw, int(round(x0)))), max(0, min(cw, int(round(x1))))))
+                c, d = sorted((max(0, min(ch, int(round(y0)))), max(0, min(ch, int(round(y1))))))
+                if b > a and d > c:
+                    dd.rectangle([a, c, b, d], fill=(0, 0, 0, 130))
+
+            shade(0, 0, cw, ky0)          # 上
+            shade(0, ky1, cw, ch)         # 下
+            shade(0, ky0, kx0, ky1)       # 左
+            shade(kx1, ky0, cw, ky1)      # 右
+            frame = Image.alpha_composite(frame, ov)
+            dr = ImageDraw.Draw(frame)
+            red = (255, 70, 70, 255)
+            dr.rectangle([kx0, ky0, kx1, ky1], outline=red, width=2)
+            for hx, hy in ((kx0, ky0), (kx1, ky0), (kx0, ky1), (kx1, ky1)):
+                dr.rectangle([hx - 6, hy - 6, hx + 6, hy + 6], fill=red)
+            st["photo"] = ImageTk.PhotoImage(frame.convert("RGB"))
+            if st["img"] is None:
+                st["img"] = cv.create_image(0, 0, anchor="nw", image=st["photo"])
+            else:
+                cv.itemconfigure(st["img"], image=st["photo"])
+            zoom_lbl.configure(text=f"缩放 {s / fit_s:.1f}×")
+
+        def zoom_at(mx, my, factor):
+            cw, ch = cv.winfo_width(), cv.winfo_height()
+            ix, iy = to_orig(mx, my)
+            s2 = max(st["fit_s"] * 0.6, min(st["s"] * factor, st["fit_s"] * 30))
+            st["fit"] = False
+            st["s"] = s2
+            st["cx"] = min(max(ix - (mx - cw / 2) / s2, 0), w)
+            st["cy"] = min(max(iy - (my - ch / 2) / s2, 0), h)
+            draw()
+
+        def zoom_at_center(factor):
+            zoom_at(cv.winfo_width() / 2, cv.winfo_height() / 2, factor)
+
+        def on_wheel(e):
+            zoom_at(e.x, e.y, 1.25 if e.delta > 0 else 0.8)
+
+        def edge_at(x, y):
+            kx0, ky0, kx1, ky1 = screen_edges()
+            d = {"l": abs(x - kx0), "r": abs(x - kx1), "t": abs(y - ky0), "b": abs(y - ky1)}
+            e = min(d, key=d.get)
+            return e if d[e] <= 10 else None
+
+        cur_map = {"l": "sb_h_double_arrow", "r": "sb_h_double_arrow",
+                   "t": "sb_v_double_arrow", "b": "sb_v_double_arrow"}
+
+        def on_motion(e):
+            if st["drag"]:
+                return
+            cv.configure(cursor=cur_map.get(edge_at(e.x, e.y), ""))
+
+        def on_press(e):
+            edge = edge_at(e.x, e.y)
+            if not edge:
+                return
+            l, t, r, b = st["bars"]
+            ix, iy = to_orig(e.x, e.y)
+            st["drag"] = edge
+            if edge == "l":
+                st["off"] = l - ix
+            elif edge == "r":
+                st["off"] = (w - r) - ix
+            elif edge == "t":
+                st["off"] = t - iy
+            else:
+                st["off"] = (h - b) - iy
+            cv.configure(cursor=cur_map[edge])
+
+        def on_drag(e):
+            edge = st["drag"]
+            if not edge:
+                return
+            l, t, r, b = st["bars"]
+            ix, iy = to_orig(e.x, e.y)
+            if edge == "l":
+                l = int(round(ix + st["off"]))
+            elif edge == "r":
+                r = int(round(w - (ix + st["off"])))
+            elif edge == "t":
+                t = int(round(iy + st["off"]))
+            else:
+                b = int(round(h - (iy + st["off"])))
+            l, t, r, b = self._clamp_bars(w, h, l, t, r, b)
+            if st["bars"] != [l, t, r, b]:
+                st["bars"] = [l, t, r, b]
+                sync_vars()
+                draw()
+
+        def on_release(e):
+            st["drag"] = None
+            on_motion(e)
+
+        def auto_reset():
+            st["bars"] = list(self._clamp_bars(w, h, *auto))
+            sync_vars()
+            draw()
+
+        def ok():
+            self.manual[p] = tuple(st["bars"])
+            win.destroy()
+            self._show_preview(p)
+
+        cv.bind("<Configure>", lambda e: draw())
+        cv.bind("<MouseWheel>", on_wheel)
+        cv.bind("<Motion>", on_motion)
+        cv.bind("<ButtonPress-1>", on_press)
+        cv.bind("<B1-Motion>", on_drag)
+        cv.bind("<ButtonRelease-1>", on_release)
+        win.bind("<Escape>", lambda e: win.destroy())
+
+        sync_vars()
+        win.update_idletasks()
+        draw()
+        win.grab_set()
 
     # ---------- 处理 ----------
     def _log(self, text: str, tag: str | None = None):
