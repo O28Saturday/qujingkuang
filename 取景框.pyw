@@ -42,7 +42,7 @@ EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
 BAR_MEAN = 1.5   # 边条平均亮度上限（0-255）
 BAR_MAX = 32     # 边条内单个像素亮度上限
 MIN_THICK = 3    # 小于 3px 的细线不算黑边
-PREVIEW_W, PREVIEW_H = 380, 250
+PREVIEW_W, PREVIEW_H = 400, 270
 _CFG_PATH = Path(os.environ.get("APPDATA") or Path.home()) / "QuJingKuang" / "settings.json"
 
 
@@ -329,8 +329,12 @@ class App(_Base):
     def __init__(self):
         super().__init__()
         self.title("取景框 · 截图去黑边工具")
-        self.geometry("1040x720")
-        self.minsize(940, 660)
+        # 窗口大小按屏幕自适应：默认 1380 宽，保证预览区 + 微调行都放得下
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        w = min(1380, sw - 80)
+        h = min(820, sh - 120)
+        self.geometry(f"{w}x{h}+{max(10, (sw - w) // 2)}+{max(10, (sh - h) // 2 - 20)}")
+        self.minsize(min(1120, sw - 40), min(700, sh - 80))
         self.option_add("*Font", ("Microsoft YaHei UI", 10))
         try:
             ttk.Style(self).theme_use("vista")
@@ -355,6 +359,9 @@ class App(_Base):
         self._cur_file: Path | None = None
         self._tune_syncing = False
         self._saved_dir = ""
+        self._pv_cache = None      # (path, rgb原图, w, h, 原图缩略图)
+        self._pv_geo = None        # (缩略宽, 缩略高, sx, sy, 原图宽, 原图高)  用于拖红线换算
+        self._drag_edge = None     # 正在拖的边：l / r / t / b
 
         # 读取上次的文件夹和设置
         cfg = load_cfg()
@@ -444,7 +451,7 @@ class App(_Base):
         self.ent_filter = ttk.Entry(fbox, textvariable=self.filter_var)
         self.ent_filter.pack(side="left", fill="x", expand=True, padx=(4, 0))
         self.filter_var.trace_add("write", self._apply_filter)
-        self.lst = tk.Listbox(left, width=46, height=13, activestyle="none",
+        self.lst = tk.Listbox(left, width=34, height=15, activestyle="none",
                               exportselection=False, selectmode="browse")
         sb = ttk.Scrollbar(left, orient="vertical", command=self.lst.yview)
         self.lst.configure(yscrollcommand=sb.set)
@@ -453,7 +460,7 @@ class App(_Base):
         self.lst.bind("<<ListboxSelect>>", self._on_select)
         self.lst.bind("<Double-Button-1>", self._on_dblclick)
 
-        right = ttk.LabelFrame(mid, text=" 预览（红框 = 将裁掉的黑边，可手动微调） ")
+        right = ttk.LabelFrame(mid, text=" 预览（红框 = 将裁掉的黑边；可直接拖红线，或在下方改数字） ")
         right.pack(side="left", fill="both", expand=True, padx=(10, 0))
         bottom = ttk.Frame(right)
         bottom.pack(side="bottom", fill="x")
@@ -461,22 +468,30 @@ class App(_Base):
         self.lbl_info.pack(side="top")
         tune = ttk.Frame(bottom)
         tune.pack(side="top", fill="x", padx=6, pady=(2, 6))
-        ttk.Label(tune, text="手动微调 上/下/左/右(px):").pack(side="left")
+        ttk.Label(tune, text="手动微调(px):").pack(side="left")
         self.var_t = tk.StringVar()
         self.var_b = tk.StringVar()
         self.var_l = tk.StringVar()
         self.var_r = tk.StringVar()
-        for v in (self.var_t, self.var_b, self.var_l, self.var_r):
+        for short, v in (("上", self.var_t), ("下", self.var_b), ("左", self.var_l), ("右", self.var_r)):
+            ttk.Label(tune, text=short).pack(side="left", padx=(8, 0))
             ttk.Spinbox(tune, from_=0, to=5000, width=4, textvariable=v,
-                        command=self._on_manual_change).pack(side="left", padx=2)
+                        command=self._on_manual_change).pack(side="left", padx=(2, 0))
             v.trace_add("write", self._on_manual_change)
-        ttk.Button(tune, text="恢复自动", command=self._reset_manual).pack(side="left", padx=(8, 0))
+        ttk.Button(tune, text="恢复自动", command=self._reset_manual).pack(side="left", padx=(12, 0))
+        ttk.Label(tune, text="← 也可拖红线", foreground="#888").pack(side="left", padx=(10, 0))
         self.lbl_before = ttk.Label(right, text="选择图片后在这里预览", anchor="center")
         self.lbl_before.pack(side="left", expand=True, padx=8, pady=8)
         self.lbl_after = ttk.Label(right, text="", anchor="center")
         self.lbl_after.pack(side="left", expand=True, padx=8, pady=8)
         self.lbl_before.bind("<Double-Button-1>", self._on_dblclick)
         self.lbl_after.bind("<Double-Button-1>", self._on_dblclick)
+        # 在左边原图上按住红线拖动 → 微调
+        self.lbl_before.bind("<Motion>", self._on_pv_motion)
+        self.lbl_before.bind("<ButtonPress-1>", self._on_pv_press)
+        self.lbl_before.bind("<B1-Motion>", self._on_pv_drag)
+        self.lbl_before.bind("<ButtonRelease-1>", self._on_pv_release)
+        self.lbl_before.bind("<Leave>", self._on_pv_leave)
 
         # ② 处理方式
         f2 = ttk.LabelFrame(self, text=" ② 处理方式 ")
@@ -572,6 +587,8 @@ class App(_Base):
         self._all_files = []
         self.manual.clear()
         self._cur_file = None
+        self._pv_geo = None
+        self._pv_cache = None
         self.base_dir = None
         if self.filter_var.get():
             self.filter_var.set("")          # 触发 _apply_filter 清空列表
@@ -649,6 +666,7 @@ class App(_Base):
         else:
             self.lbl_sel.configure(text="没有符合条件的图片" if kw else "该位置没有图片")
             self._cur_file = None
+            self._pv_geo = None
             self.lbl_before.configure(image="", text="选择图片后在这里预览")
             self.lbl_after.configure(image="", text="")
             self.lbl_info.configure(text="")
@@ -713,55 +731,143 @@ class App(_Base):
         self.manual.pop(p, None)
         self._show_preview(p)
 
+    @staticmethod
+    def _clamp_bars(w, h, l, t, r, b):
+        l = max(0, min(int(l), w - 1))
+        r = max(0, min(int(r), w - 1 - l))
+        t = max(0, min(int(t), h - 1))
+        b = max(0, min(int(b), h - 1 - t))
+        return l, t, r, b
+
+    def _bars_from_vars(self):
+        """读当前 4 个微调框里的值（不合法返回 None）。"""
+        try:
+            l = int(float(self.var_l.get().strip()))
+            t = int(float(self.var_t.get().strip()))
+            r = int(float(self.var_r.get().strip()))
+            b = int(float(self.var_b.get().strip()))
+        except ValueError:
+            return None
+        if min(l, t, r, b) < 0:
+            return None
+        return l, t, r, b
+
+    def _load_src(self, p: Path):
+        """读原图并缓存（RGB 原图 + 缩略图），拖红线时不用反复读盘。"""
+        c = self._pv_cache
+        if c is not None and c[0] == p:
+            return c[1], c[2], c[3], c[4]
+        with Image.open(p) as im:
+            im.load()
+            rgb = im.convert("RGB")
+        thumb = rgb.copy()
+        thumb.thumbnail((PREVIEW_W, PREVIEW_H), Image.LANCZOS)
+        self._pv_cache = (p, rgb, rgb.width, rgb.height, thumb)
+        return rgb, rgb.width, rgb.height, thumb
+
     def _show_preview(self, p: Path):
         self._cur_file = p
         try:
-            with Image.open(p) as im:
-                im.load()
-                w, h = im.size
-                auto = detect_bars(im, self.cfg_mean.get(), self.cfg_max.get(), self.cfg_min.get())
-                stored = self.manual.get(p)
-                bars = stored if stored is not None else auto
-                l, t, r, b = bars
-                l = max(0, min(int(l), w - 1))
-                r = max(0, min(int(r), w - 1 - l))
-                t = max(0, min(int(t), h - 1))
-                b = max(0, min(int(b), h - 1 - t))
-                bars = (l, t, r, b)
-                self._sync_tune_vars(bars)
-                rgb = im.convert("RGB")
-                before = rgb.copy()
-                before.thumbnail((PREVIEW_W, PREVIEW_H), Image.LANCZOS)
-                sx, sy = before.width / w, before.height / h
-                if any(bars):
-                    d = ImageDraw.Draw(before)
-                    if l:
-                        d.rectangle([0, 0, max(1, int(l * sx) - 1), before.height - 1], outline=(255, 60, 60), width=2)
-                    if t:
-                        d.rectangle([0, 0, before.width - 1, max(1, int(t * sy) - 1)], outline=(255, 60, 60), width=2)
-                    if r:
-                        d.rectangle([min(before.width - 2, before.width - int(r * sx)), 0, before.width - 1, before.height - 1],
-                                    outline=(255, 60, 60), width=2)
-                    if b:
-                        d.rectangle([0, min(before.height - 2, before.height - int(b * sy)), before.width - 1, before.height - 1],
-                                    outline=(255, 60, 60), width=2)
-                    after = im.crop((l, t, w - r, h - b)).convert("RGB")
-                    after.thumbnail((PREVIEW_W, PREVIEW_H), Image.LANCZOS)
-                    info = f"原图 {w}×{h} → 处理后 {w - l - r}×{h - t - b}（左{l} 上{t} 右{r} 下{b}）"
-                    if stored is not None:
-                        info += " · 手动"
-                else:
-                    after = rgb.copy()
-                    after.thumbnail((PREVIEW_W, PREVIEW_H), Image.LANCZOS)
-                    info = f"{w}×{h} · 未检测到黑边，不会改动" + ("（手动清零）" if stored is not None else "")
-                self._preview_imgs = [ImageTk.PhotoImage(before), ImageTk.PhotoImage(after)]
-                self.lbl_before.configure(image=self._preview_imgs[0], text="")
-                self.lbl_after.configure(image=self._preview_imgs[1], text="")
-                self.lbl_info.configure(text=info)
+            rgb, w, h, thumb = self._load_src(p)
+            auto = detect_bars(rgb, self.cfg_mean.get(), self.cfg_max.get(), self.cfg_min.get())
+            stored = self.manual.get(p)
+            bars = self._clamp_bars(w, h, *(stored if stored is not None else auto))
+            l, t, r, b = bars
+            self._sync_tune_vars(bars)
+            before = thumb.copy()
+            bw, bh = before.size
+            sx, sy = bw / w, bh / h
+            self._pv_geo = (bw, bh, sx, sy, w, h)
+            if any(bars):
+                d = ImageDraw.Draw(before)
+                if l:
+                    d.rectangle([0, 0, max(1, int(l * sx) - 1), bh - 1], outline=(255, 60, 60), width=2)
+                if t:
+                    d.rectangle([0, 0, bw - 1, max(1, int(t * sy) - 1)], outline=(255, 60, 60), width=2)
+                if r:
+                    d.rectangle([min(bw - 2, bw - int(r * sx)), 0, bw - 1, bh - 1], outline=(255, 60, 60), width=2)
+                if b:
+                    d.rectangle([0, min(bh - 2, bh - int(b * sy)), bw - 1, bh - 1], outline=(255, 60, 60), width=2)
+                after = rgb.crop((l, t, w - r, h - b))
+                after.thumbnail((PREVIEW_W, PREVIEW_H), Image.LANCZOS)
+                info = f"原图 {w}×{h} → 处理后 {w - l - r}×{h - t - b}（左{l} 上{t} 右{r} 下{b}）"
+                if stored is not None:
+                    info += " · 手动"
+            else:
+                after = thumb.copy()
+                info = f"{w}×{h} · 未检测到黑边，不会改动" + ("（手动清零）" if stored is not None else "")
+            self._preview_imgs = [ImageTk.PhotoImage(before), ImageTk.PhotoImage(after)]
+            self.lbl_before.configure(image=self._preview_imgs[0], text="")
+            self.lbl_after.configure(image=self._preview_imgs[1], text="")
+            self.lbl_info.configure(text=info)
         except Exception as e:
+            self._pv_geo = None
             self.lbl_before.configure(image="", text=f"预览失败: {e}")
             self.lbl_after.configure(image="", text="")
             self.lbl_info.configure(text="")
+
+    # ---------- 在左边原图上拖红线微调 ----------
+    def _edge_at(self, x, y):
+        """鼠标落在哪条红边附近（7 像素内）→ 'l' / 'r' / 't' / 'b'，否则 None。"""
+        g = self._pv_geo
+        bars = self._bars_from_vars()
+        if not g or bars is None:
+            return None
+        bw, bh, sx, sy, w, h = g
+        l, t, r, b = bars
+        dist = {
+            "l": abs(x - l * sx),
+            "r": abs(x - (bw - r * sx)),
+            "t": abs(y - t * sy),
+            "b": abs(y - (bh - b * sy)),
+        }
+        edge = min(dist, key=dist.get)
+        return edge if dist[edge] <= 7 else None
+
+    def _on_pv_motion(self, evt):
+        if self._drag_edge:
+            return
+        edge = self._edge_at(evt.x, evt.y)
+        cur = {"l": "sb_h_double_arrow", "r": "sb_h_double_arrow",
+               "t": "sb_v_double_arrow", "b": "sb_v_double_arrow"}.get(edge, "")
+        self.lbl_before.configure(cursor=cur)
+
+    def _on_pv_press(self, evt):
+        edge = self._edge_at(evt.x, evt.y)
+        if edge:
+            self._drag_edge = edge
+            self._on_pv_drag(evt)
+
+    def _on_pv_drag(self, evt):
+        if not self._drag_edge or self._pv_geo is None or self._cur_file is None:
+            return
+        bw, bh, sx, sy, w, h = self._pv_geo
+        bars = self._bars_from_vars()
+        if bars is None:
+            bars = (0, 0, 0, 0)
+        l, t, r, b = bars
+        x = max(0, min(evt.x, bw))
+        y = max(0, min(evt.y, bh))
+        edge = self._drag_edge
+        if edge == "l":
+            l = int(round(x / sx))
+        elif edge == "r":
+            r = int(round((bw - x) / sx))
+        elif edge == "t":
+            t = int(round(y / sy))
+        elif edge == "b":
+            b = int(round((bh - y) / sy))
+        l, t, r, b = self._clamp_bars(w, h, l, t, r, b)
+        self.manual[self._cur_file] = (l, t, r, b)
+        self._show_preview(self._cur_file)
+
+    def _on_pv_release(self, evt):
+        self._drag_edge = None
+        self._on_pv_motion(evt)
+
+    def _on_pv_leave(self, _evt):
+        if not self._drag_edge:
+            self.lbl_before.configure(cursor="")
 
     # ---------- 处理 ----------
     def _log(self, text: str, tag: str | None = None):
@@ -920,7 +1026,9 @@ class App(_Base):
                 "完成",
                 f"处理完成：\n裁剪 {n_crop} 张\n无黑边 {n_no} 张\n失败 {n_err} 张\n\n要打开输出位置吗？"):
             self.open_output()
-        # 刷新当前预览（原地替换后图片已变）
+        # 刷新当前预览（原地替换后图片已变，缓存和手动值都作废）
+        self._pv_cache = None
+        self.manual.clear()
         sel = self.lst.curselection()
         if sel and sel[0] < len(self.files):
             self._show_preview(self.files[sel[0]])
